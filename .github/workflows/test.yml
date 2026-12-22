@@ -1,0 +1,71 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx-starts:
+    name: nginx starts (${{ matrix.relay-config }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        relay-config:
+          - nginx.conf
+          - nginx-staging.conf
+    env:
+      NGINX_RELAY_CONFIG: ${{ matrix.relay-config }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create self-signed certificate
+        run: |
+          # Mirrors init-certificate.sh products:
+          #   1. certificate + key
+          #   2. latest tls configs
+          conf=data/certbot/conf
+          mkdir -p "$conf/live/proxy.example.org"
+          openssl req -x509 -newkey ML-DSA-87 -noenc -days 1 \
+            -subj "/CN=proxy.example.org" \
+            -keyout "$conf/live/proxy.example.org/privkey.pem" \
+            -out "$conf/live/proxy.example.org/fullchain.pem"
+          ln -s live/proxy.example.org "$conf/active"
+          curl -sSf https://raw.githubusercontent.com/certbot/certbot/refs/heads/main/certbot/src/certbot/_internal/plugins/nginx/tls_configs/options-ssl-nginx.conf > "$conf/options-ssl-nginx.conf"
+          curl -sSf https://raw.githubusercontent.com/certbot/certbot/main/certbot/src/certbot/ssl-dhparams.pem > "$conf/ssl-dhparams.pem"
+
+      - name: Start services
+        run: docker compose up --detach --wait --wait-timeout 60
+
+      - name: Check nginx is running
+        run: |
+          # Give nginx a moment to crash and restart if the configuration is bad
+          sleep 5
+          for service in nginx-terminate nginx-relay; do
+            id=$(docker compose ps --quiet "$service")
+            status=$(docker inspect --format '{{.State.Status}}' "$id")
+            restarts=$(docker inspect --format '{{.RestartCount}}' "$id")
+            echo "$service: status=$status restarts=$restarts"
+            if [ "$status" != "running" ] || [ "$restarts" != "0" ]; then
+              echo "::error::$service is not running cleanly"
+              exit 1
+            fi
+          done
+
+      - name: Check TLS listener
+        run: |
+          echo | openssl s_client -connect localhost:443 -servername proxy.example.org 2>/dev/null \
+            | grep -q 'subject=CN *= *proxy.example.org'
+
+      - name: Show logs for detailed errors
+        # 'if: always()' idiom prevents the step from being skipped if a previous step fails
+        if: always()
+        run: docker compose logs
+
+      - name: Stop services
+        if: always()
+        run: docker compose down
